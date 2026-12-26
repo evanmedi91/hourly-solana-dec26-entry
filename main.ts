@@ -123,3 +123,4 @@ process.stdin.on("data", (chunk: string) => {
     }
   }
 });
+// Revision: breadth gate stays at three rising symbols before entries open.
