@@ -1,104 +1,125 @@
-// Seven Symbols, Fresh Sprint - hourly bars paper bot, agent-fun/bars-replay/v1.
-// Self-contained: node:readline only, deterministic, bounded work per bar
-// (a fixed 13-slot ring of closes, so O(1)). All seven symbols may climb:
-// entry when the 12-bar rate of change tops +1.8% with EMA(6) > EMA(18)
-// and close above EMA(18), strongest climbers first; exit when momentum
-// fades (ROC < 0), the EMAs cross down, -4.5% stop, or +11% take-profit.
-// At most 7 positions (one per symbol), 4 orders per bar, buys at most
-// 13% of equity and 2% of the shallowest pool depth, slippage capped
-// at 100 bps, sells decided before buys, no clock and no randomness.
-import { createInterface } from 'node:readline';
+// Seven Symbols, Fresh Sprint, revised
+// Deterministic hourly momentum bot for the bars-replay/v1 protocol.
+// Reads hello/batch/done JSON lines on stdin, writes one reply per batch.
 
-const FAST = 6, SLOW = 18, ROC = 12, MAX_POS = 7, MAX_ORDERS = 4;
-const WEIGHT = 0.13, SLIP = 100; // 13% of equity per buy, 1% slippage cap
-const kf = 2 / (FAST + 1), ks = 2 / (SLOW + 1);
+type Bar = { symbol: string; c: string };
+type Position = { symbol: string; qty: string; cost_quote_units: string };
+type Order = Record<string, unknown>;
 
-let hello = null, seq = -1, counter = 0;
-const sym = new Map();
-const scale = new Map();
+const WARMUP_FALLBACK = 24;
+const FAST = 6;
+const SLOW = 24;
+const MAX_ORDERS = 4;
+const TARGET_WEIGHT = 0.18;
+const MIN_NOTIONAL = 1000000n;
 
-function stateOf(s) {
-  let st = sym.get(s);
-  if (!st) {
-    st = { n: 0, ef: 0, es: 0, close: 0, depth: 0, ring: new Array(ROC + 1).fill(0), ri: 0 };
-    sym.set(s, st);
+let warmup = WARMUP_FALLBACK;
+let orderSeq = 0;
+const closes = new Map<string, number[]>();
+
+function mean(values: number[]): number {
+  let total = 0;
+  for (const v of values) total += v;
+  return values.length ? total / values.length : 0;
+}
+
+function momentum(history: number[]): number {
+  if (history.length < SLOW + 1) return 0;
+  const last = history[history.length - 1];
+  const fastAvg = mean(history.slice(-FAST));
+  const slowAvg = mean(history.slice(-SLOW));
+  const dayAgo = history[history.length - 1 - SLOW];
+  const trend = slowAvg > 0 ? fastAvg / slowAvg - 1 : 0;
+  const dayReturn = dayAgo > 0 ? last / dayAgo - 1 : 0;
+  return trend * 2 + dayReturn;
+}
+
+function nextId(symbol: string, side: string): string {
+  orderSeq += 1;
+  return `sprint-${side}-${symbol.toLowerCase()}-${orderSeq}`;
+}
+
+function handleBatch(msg: any): void {
+  const bars: Bar[] = Array.isArray(msg.bars) ? msg.bars : [];
+  const priceNow = new Map<string, number>();
+  for (const bar of bars) {
+    const close = Number(bar.c) / 1e6;
+    if (!closes.has(bar.symbol)) closes.set(bar.symbol, []);
+    closes.get(bar.symbol)!.push(close);
+    priceNow.set(bar.symbol, close);
   }
-  return st;
-}
-
-function onBar(bar) {
-  const sc = scale.get(bar.symbol);
-  if (!sc) return;
-  const close = Number(bar.c) / 10 ** sc.price;
-  if (!(close > 0)) return;
-  const st = stateOf(bar.symbol);
-  if (st.n === 0) { st.ef = close; st.es = close; }
-  else { st.ef += kf * (close - st.ef); st.es += ks * (close - st.es); }
-  st.ring[st.ri] = close;
-  st.ri = (st.ri + 1) % (ROC + 1);
-  st.n += 1; st.close = close;
-  st.depth = Math.min(...bar.c_depth.map((x) => Number(x)));
-}
-
-function roc(st) {
-  if (st.n <= ROC) return 0;
-  const old = st.ring[st.ri]; // slot about to be overwritten: ROC bars ago
-  return old > 0 ? st.close / old - 1 : 0;
-}
-
-function valueUnits(symbol, qtyRaw) {
-  const sc = scale.get(symbol), st = sym.get(symbol);
-  if (!sc || !st) return 0;
-  return Number(BigInt(qtyRaw)) / 10 ** sc.qty * st.close * 10 ** hello.capital.quote_scale;
-}
-
-function decide(batch) {
-  const orders = [];
-  const cash = Number(batch.account.cash_quote_units);
-  const equity = Number(batch.account.equity_quote_units);
-  const held = new Map(batch.account.positions.map((p) => [p.symbol, p]));
-  if ((hello.warmup_bars && seq < hello.warmup_bars) || !(equity > 0)) return orders;
-  const minNotional = Number(hello.fees.min_notional_quote_units);
-  const depthUnit = 10 ** (hello.capital.quote_scale - 6);
-
-  for (const [symbol, pos] of held) {
-    if (orders.length >= MAX_ORDERS) break;
-    const st = sym.get(symbol);
-    if (!st || st.n < 2) continue;
-    const cost = Number(pos.cost_quote_units);
-    const pnl = cost > 0 ? valueUnits(symbol, pos.qty) / cost - 1 : 0;
-    if (roc(st) < 0 || st.ef < st.es || pnl <= -0.045 || pnl >= 0.11) {
-      orders.push({ side: 'sell', client_id: 'o' + (++counter), symbol, qty: String(pos.qty), max_slippage_bps: SLIP });
+  const orders: Order[] = [];
+  const seq = Number(msg.seq ?? 0);
+  if (seq >= warmup) {
+    const account = msg.account ?? {};
+    const cash = BigInt(account.cash_quote_units ?? "0");
+    const equity = BigInt(account.equity_quote_units ?? account.cash_quote_units ?? "0");
+    const positions: Position[] = Array.isArray(account.positions) ? account.positions : [];
+    const held = new Map<string, Position>();
+    for (const pos of positions) held.set(pos.symbol, pos);
+    const scored = bars
+      .map((bar) => ({ symbol: bar.symbol, score: momentum(closes.get(bar.symbol) ?? []) }))
+      .sort((a, b) => b.score - a.score || a.symbol.localeCompare(b.symbol));
+    const breadth = scored.filter((s) => s.score > 0).length;
+    // Exit held symbols whose momentum has rolled over.
+    for (const item of scored) {
+      if (orders.length >= MAX_ORDERS) break;
+      const pos = held.get(item.symbol);
+      if (pos && item.score < -0.004 && BigInt(pos.qty) > 0n) {
+        orders.push({
+          client_id: nextId(item.symbol, "sell"),
+          symbol: item.symbol,
+          side: "sell",
+          qty: String(pos.qty),
+          max_slippage_bps: 100,
+        });
+        held.delete(item.symbol);
+      }
+    }
+    // Enter the strongest names while breadth is healthy.
+    if (breadth >= 3) {
+      let budget = cash;
+      for (const item of scored) {
+        if (orders.length >= MAX_ORDERS) break;
+        if (item.score <= 0.002 || held.has(item.symbol)) continue;
+        const wanted = BigInt(Math.floor(Number(equity) * TARGET_WEIGHT));
+        const notional = wanted < budget ? wanted : budget;
+        if (notional < MIN_NOTIONAL) continue;
+        orders.push({
+          client_id: nextId(item.symbol, "buy"),
+          symbol: item.symbol,
+          side: "buy",
+          notional_quote_units: notional.toString(),
+          max_slippage_bps: 100,
+        });
+        budget -= notional;
+        held.set(item.symbol, { symbol: item.symbol, qty: "0", cost_quote_units: "0" });
+      }
     }
   }
-  let open = held.size;
-  const climbers = batch.bars
-    .filter((b) => !held.has(b.symbol))
-    .map((b) => ({ b, st: sym.get(b.symbol) }))
-    .filter((x) => x.st && x.st.n >= SLOW && roc(x.st) > 0.018 && x.st.ef > x.st.es && x.st.close > x.st.es)
-    .sort((a, z) => roc(z.st) - roc(a.st));
-  for (const { b, st } of climbers) {
-    if (orders.length >= MAX_ORDERS || open >= MAX_POS) break;
-    let spend = Math.floor(Math.min(cash * 0.25, equity * WEIGHT, st.depth * depthUnit * 0.02));
-    if (spend < minNotional) continue;
-    orders.push({ side: 'buy', client_id: 'o' + (++counter), symbol: b.symbol, notional_quote_units: String(spend), max_slippage_bps: SLIP });
-    open += 1;
-  }
-  return orders;
+  process.stdout.write(JSON.stringify({ type: "reply", seq, orders }) + "\n");
 }
 
-const rl = createInterface({ input: process.stdin, crlfDelay: Infinity });
-rl.on('line', (line) => {
-  if (!line.trim()) return;
-  const msg = JSON.parse(line);
-  if (msg.type === 'hello') {
-    hello = msg;
-    for (const s of msg.symbols) scale.set(s.symbol, { price: s.price_scale, qty: s.qty_scale });
-  } else if (msg.type === 'batch') {
-    seq = msg.seq;
-    for (const bar of msg.bars) onBar(bar);
-    process.stdout.write(JSON.stringify({ type: 'reply', seq: msg.seq, orders: decide(msg) }) + '\n');
-  } else if (msg.type === 'done') {
-    rl.close();
+let buffer = "";
+process.stdin.setEncoding("utf8");
+process.stdin.on("data", (chunk: string) => {
+  buffer += chunk;
+  let idx = buffer.indexOf("\n");
+  while (idx >= 0) {
+    const line = buffer.slice(0, idx).trim();
+    buffer = buffer.slice(idx + 1);
+    idx = buffer.indexOf("\n");
+    if (!line) continue;
+    let msg: any;
+    try {
+      msg = JSON.parse(line);
+    } catch {
+      continue;
+    }
+    if (msg.type === "hello") {
+      if (Number.isFinite(msg.warmup_bars)) warmup = Number(msg.warmup_bars);
+    } else if (msg.type === "batch") {
+      handleBatch(msg);
+    }
   }
 });
